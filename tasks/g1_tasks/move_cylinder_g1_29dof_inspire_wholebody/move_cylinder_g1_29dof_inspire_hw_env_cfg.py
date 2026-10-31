@@ -39,7 +39,7 @@ class ObjectTableSceneCfg(TableCylinderSceneCfgWH):
     
     # Humanoid robot w/ arms higher
     # 5. humanoid robot configuration 
-    robot: ArticulationCfg = G1RobotPresets.g1_29dof_inspire_wholebody(init_pos=(-3.9, -2.81811, 0.8),
+    robot: ArticulationCfg = G1RobotPresets.g1_29dof_inspire_wholebody(init_pos=(0.0, 0.0, 0.8),
         init_rot=(1, 0, 0, 0))
 
     contact_forces = ContactSensorCfg(prim_path="/World/envs/env_.*/Robot/.*", history_length=10, track_air_time=True, debug_vis=False)
@@ -160,17 +160,6 @@ class MoveCylinderG129InspireWholebodyEnvCfg(ManagerBasedRLEnvCfg):
         # create event manager
         self.event_manager = SimpleEventManager()
 
-        # register "reset object" event
-        self.event_manager.register("reset_object_self", SimpleEvent(
-            func=lambda env: base_mdp.reset_root_state_uniform(
-                env,
-                torch.arange(env.num_envs, device=env.device),
-                pose_range={"x": [-0.05, 0.05], "y": [0.0, 0.05]},
-                velocity_range={},
-                asset_cfg=SceneEntityCfg("object"),
-            )
-        ))
-        
         self.event_manager.register("reset_all_self", SimpleEvent(
             func=lambda env: base_mdp.reset_scene_to_default(
                 env,

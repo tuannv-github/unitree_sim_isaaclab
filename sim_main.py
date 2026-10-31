@@ -492,7 +492,13 @@ def main():
                     if reset_pose_cmd is not None:
                         try:
                             reset_category = reset_pose_cmd.get("reset_category")
-                            if (args_cli.enable_wholebody_dds and (reset_category == '1' or reset_category == '2')) or (not args_cli.enable_wholebody_dds and reset_category == '1'):
+                            if args_cli.enable_wholebody_dds and (reset_category == '1' or reset_category == '2'):
+                                print("reset robot")
+                                env_cfg.event_manager.trigger("reset_all_self", env)
+                                if hasattr(action_provider, "reset_policy"):
+                                    action_provider.reset_policy()
+                                reset_pose_dds.write_reset_pose_command(-1)
+                            elif not args_cli.enable_wholebody_dds and reset_category == '1':
                                 print("reset object")
                                 env_cfg.event_manager.trigger("reset_object_self", env)
                                 reset_pose_dds.write_reset_pose_command(-1)

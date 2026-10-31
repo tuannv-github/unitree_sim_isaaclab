@@ -77,7 +77,292 @@ class DDSRLActionProvider(ActionProvider):
             self._right_hand_buf = torch.empty(len(self._right_hand_source_indices), device=device, dtype=torch.float32)
         if self.enable_inspire:
             self._inspire_buf = torch.empty(12, device=device, dtype=torch.float32)
+
+        policy_name = os.path.basename(self.policy_path)
+        self.use_wo_gait = "wo_gait" in policy_name
+        self.use_unitree_loco = (not self.use_wo_gait) and "policy_lstm" in policy_name
+        if self.use_wo_gait:
+            self._init_wo_gait()
+        elif self.use_unitree_loco:
+            self._init_unitree_loco()
+        else:
+            print(f"[DDSActionProvider] Isaac Sim locomotion: {self.policy_path}")
         
+    def _init_wo_gait(self):
+        """RoboJuDo UnitreeWoGaitPolicy: 5-frame history, 29 body joints, no phase clock."""
+        device = self.env.device
+        if len(self.old_action_joints_names) != 29:
+            raise ValueError(f"wo_gait expects 29 body joints, found {len(self.old_action_joints_names)}")
+        default = [
+            -0.1, -0.1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.3, 0.3,
+            0.3, 0.3, -0.2, -0.2, 0.25, -0.25, 0.0, 0.0, 0.0, 0.0,
+            0.97, 0.97, 0.15, -0.15, 0.0, 0.0, 0.0, 0.0,
+        ]
+        self._wo_idx = torch.tensor(self.old_action_indices, dtype=torch.long, device=device)
+        self._wo_default = torch.tensor(default, dtype=torch.float32, device=device)
+        self._wo_last_action = torch.zeros(29, dtype=torch.float32, device=device)
+        self._wo_hist = torch.zeros(5, 96, dtype=torch.float32, device=device)
+        self._wo_command = torch.zeros(3, dtype=torch.float32, device=device)
+        self._wo_max_cmd = torch.tensor([0.8, 0.5, 1.57], dtype=torch.float32, device=device)
+        self._walk_command = self._wo_command
+        self._set_policy_gains(
+            [
+                "left_hip_pitch_joint", "right_hip_pitch_joint", "waist_yaw_joint",
+                "left_hip_roll_joint", "right_hip_roll_joint", "waist_roll_joint",
+                "left_hip_yaw_joint", "right_hip_yaw_joint", "waist_pitch_joint",
+                "left_knee_joint", "right_knee_joint",
+                "left_shoulder_pitch_joint", "right_shoulder_pitch_joint",
+                "left_ankle_pitch_joint", "right_ankle_pitch_joint",
+                "left_shoulder_roll_joint", "right_shoulder_roll_joint",
+                "left_ankle_roll_joint", "right_ankle_roll_joint",
+                "left_shoulder_yaw_joint", "right_shoulder_yaw_joint",
+                "left_elbow_joint", "right_elbow_joint",
+                "left_wrist_roll_joint", "right_wrist_roll_joint",
+                "left_wrist_pitch_joint", "right_wrist_pitch_joint",
+                "left_wrist_yaw_joint", "right_wrist_yaw_joint",
+            ],
+            stiffness=[
+                100, 100, 200, 100, 100, 40, 100, 100, 40, 150, 150,
+                40, 40, 40, 40, 40, 40, 40, 40, 40, 40,
+                40, 40, 40, 40, 40, 40, 40, 40,
+            ],
+            damping=[
+                2, 2, 5, 2, 2, 5, 2, 2, 5, 4, 4,
+                10, 10, 2, 2, 10, 10, 2, 2, 10, 10,
+                10, 10, 10, 10, 10, 10, 10, 10,
+            ],
+        )
+        print(f"[DDSActionProvider] RoboJuDo wo_gait policy: {self.policy_path}")
+
+    def _init_unitree_loco(self):
+        """RoboJuDo UnitreePolicy: 12 leg joints plus a gait clock. This is the original g1 locomotion."""
+        device = self.env.device
+        names = [
+            "left_hip_pitch_joint",
+            "left_hip_roll_joint",
+            "left_hip_yaw_joint",
+            "left_knee_joint",
+            "left_ankle_pitch_joint",
+            "left_ankle_roll_joint",
+            "right_hip_pitch_joint",
+            "right_hip_roll_joint",
+            "right_hip_yaw_joint",
+            "right_knee_joint",
+            "right_ankle_pitch_joint",
+            "right_ankle_roll_joint",
+        ]
+        default = [-0.1, 0.0, 0.0, 0.3, -0.2, 0.0, -0.1, 0.0, 0.0, 0.3, -0.2, 0.0]
+        self._loco_idx = torch.tensor([self.joint_to_index[name] for name in names], dtype=torch.long, device=device)
+        self._loco_default = torch.tensor(default, dtype=torch.float32, device=device)
+        self._loco_last_action = torch.zeros(12, dtype=torch.float32, device=device)
+        self._loco_step = 0
+        self._walk_command = torch.zeros(3, dtype=torch.float32, device=device)
+        self._wo_command = self._walk_command
+        self._wo_max_cmd = torch.tensor([0.8, 0.5, 1.57], dtype=torch.float32, device=device)
+        self._reset_lstm()
+        leg = [
+            "left_hip_pitch_joint", "left_hip_roll_joint", "left_hip_yaw_joint",
+            "left_knee_joint", "left_ankle_pitch_joint", "left_ankle_roll_joint",
+        ]
+        self._set_policy_gains(
+            leg + [name.replace("left_", "right_") for name in leg],
+            stiffness=[100, 100, 100, 150, 40, 40] * 2,
+            damping=[2, 2, 2, 4, 2, 2] * 2,
+            effort=[88, 88, 88, 139, 50, 50] * 2,
+        )
+        print(f"[DDSActionProvider] RoboJuDo unitree locomotion: {self.policy_path}")
+
+    def _set_policy_gains(self, names, stiffness, damping, effort=None):
+        """Use the RoboJuDo training PD on the named joints."""
+        robot = self.env.scene["robot"]
+        index = {name: i for i, name in enumerate(robot.joint_names)}
+        missing = [name for name in names if name not in index]
+        if missing:
+            raise ValueError(f"policy gains missing joints: {missing}")
+        joint_ids = [index[name] for name in names]
+        device = robot.device
+        kp = torch.tensor(stiffness, dtype=torch.float32, device=device).unsqueeze(0)
+        kd = torch.tensor(damping, dtype=torch.float32, device=device).unsqueeze(0)
+        robot.write_joint_stiffness_to_sim(kp, joint_ids=joint_ids)
+        robot.write_joint_damping_to_sim(kd, joint_ids=joint_ids)
+        robot.data.default_joint_stiffness[:, joint_ids] = kp
+        robot.data.default_joint_damping[:, joint_ids] = kd
+        if effort is not None:
+            tau = torch.tensor(effort, dtype=torch.float32, device=device).unsqueeze(0)
+            robot.write_joint_effort_limit_to_sim(tau, joint_ids=joint_ids)
+        by_id = {joint_id: src for src, joint_id in enumerate(joint_ids)}
+
+        def write_column(tensor, local, value):
+            if tensor is None:
+                return
+            if tensor.ndim == 1:
+                tensor[local] = value
+            else:
+                tensor[:, local] = value
+
+        for actuator in robot.actuators.values():
+            indices = actuator.joint_indices
+            if isinstance(indices, torch.Tensor):
+                indices = indices.detach().cpu().tolist()
+            for local, joint_id in enumerate(indices):
+                src = by_id.get(int(joint_id))
+                if src is None:
+                    continue
+                write_column(actuator.stiffness, local, stiffness[src])
+                write_column(actuator.damping, local, damping[src])
+                if effort is not None:
+                    write_column(getattr(actuator, "effort_limit", None), local, effort[src])
+        print(f"[DDSActionProvider] RoboJuDo PD gains on {len(names)} joints")
+
+    def _reset_lstm(self):
+        for name in ("hidden_state", "cell_state"):
+            state = getattr(self.policy, name, None)
+            if state is not None:
+                state.zero_()
+
+    def reset_policy(self):
+        """Drop gait memory and the stored walk command after a scene reset."""
+        if getattr(self, "use_wo_gait", False):
+            self._wo_hist.zero_()
+            self._wo_last_action.zero_()
+            self._wo_command.zero_()
+        if getattr(self, "use_unitree_loco", False):
+            self._loco_last_action.zero_()
+            self._loco_step = 0
+            self._walk_command.zero_()
+            self._reset_lstm()
+        run_command_dds = getattr(self, "run_command_dds", None)
+        if run_command_dds:
+            run_command_dds.write_run_command([0.0, 0.0, 0.0, 0.8])
+
+    def _read_walk_command(self):
+        """Keep the latest [vx, vy, yaw] from rt/run_command/cmd. Height is unused."""
+        command = self._wo_command
+        run_command = None
+        run_command_dds = getattr(self, "run_command_dds", None)
+        if run_command_dds:
+            run_command = run_command_dds.get_run_command()
+        if not run_command or "run_command" not in run_command:
+            return command
+        run_command_data = run_command["run_command"]
+        values = None
+        if isinstance(run_command_data, str):
+            try:
+                parsed = ast.literal_eval(run_command_data)
+                if isinstance(parsed, list) and len(parsed) >= 3:
+                    values = parsed
+            except (ValueError, SyntaxError):
+                values = None
+        else:
+            try:
+                if len(run_command_data) >= 3:
+                    values = run_command_data
+            except TypeError:
+                values = None
+        if values is None:
+            return command
+        command[0] = float(values[0])
+        command[1] = float(values[1])
+        command[2] = float(values[2])
+        command.clamp_(-self._wo_max_cmd, self._wo_max_cmd)
+        return command
+
+    def _wo_gait_observation(self, command):
+        robot = self.env.scene["robot"].data
+        ang = robot.root_ang_vel_b[0] * 0.2
+        gravity = robot.projected_gravity_b[0]
+        dof_pos = (robot.joint_pos[0].index_select(0, self._wo_idx) - self._wo_default)
+        dof_vel = robot.joint_vel[0].index_select(0, self._wo_idx) * 0.05
+        frame = torch.cat([ang, gravity, command, dof_pos, dof_vel, self._wo_last_action])
+        self._wo_hist = torch.roll(self._wo_hist, shifts=-1, dims=0)
+        self._wo_hist[-1] = frame
+        parts = []
+        for start, end in ((0, 3), (3, 6), (6, 9), (9, 38), (38, 67), (67, 96)):
+            parts.append(self._wo_hist[:, start:end].reshape(-1))
+        return torch.cat(parts)
+
+    def _get_wo_gait_action(self):
+        try:
+            full_action = self._full_action_buf
+            full_action.zero_()
+            command = self._read_walk_command()
+            obs = self._wo_gait_observation(command)
+            with torch.no_grad():
+                raw = self.policy(obs.unsqueeze(0)).view(-1)
+            self._wo_last_action = raw
+            full_action.index_copy_(0, self._wo_idx, self._wo_default + raw * 0.25)
+            self._apply_arm_commands(full_action)
+            self._apply_hand_commands(full_action)
+            self._step_physics(full_action)
+        except Exception as e:
+            print(f"[{self.name}] Get wo_gait action failed: {e}")
+            return None
+
+    def _get_unitree_loco_action(self):
+        try:
+            full_action = self._full_action_buf
+            full_action.copy_(self.env.scene["robot"].data.default_joint_pos[0])
+            command = self._read_walk_command()
+            phase = self._loco_step * 0.02 / 0.8
+            robot = self.env.scene["robot"].data
+            ang = robot.root_ang_vel_b[0] * 0.25
+            gravity = robot.projected_gravity_b[0]
+            cmd = command * torch.tensor([2.0, 2.0, 0.25], device=command.device)
+            dof_pos = robot.joint_pos[0].index_select(0, self._loco_idx) - self._loco_default
+            dof_vel = robot.joint_vel[0].index_select(0, self._loco_idx) * 0.05
+            angle = torch.tensor(phase * 6.2831853, dtype=torch.float32, device=command.device)
+            clock = torch.stack((torch.sin(angle), torch.cos(angle)))
+            obs = torch.cat([ang, gravity, cmd, dof_pos, dof_vel, self._loco_last_action, clock])
+            with torch.no_grad():
+                raw = self.policy(obs.unsqueeze(0)).view(-1)
+            smoothed = 0.2 * self._loco_last_action + 0.8 * raw
+            self._loco_last_action = smoothed
+            self._loco_step += 1
+            full_action.index_copy_(0, self._loco_idx, self._loco_default + smoothed * 0.25)
+            self._apply_arm_commands(full_action)
+            self._apply_hand_commands(full_action)
+            self._step_physics(full_action)
+        except Exception as e:
+            print(f"[{self.name}] Get unitree locomotion failed: {e}")
+            return None
+
+    def _apply_arm_commands(self, full_action):
+        """Copy rt/lowcmd arm targets (motors 15-28) onto the body pose."""
+        if not (self.enable_robot == "g129" and self.robot_dds and hasattr(self, "_arm_source_idx_t")):
+            return
+        cmd_data = self.robot_dds.get_robot_command()
+        if not cmd_data or "motor_cmd" not in cmd_data:
+            return
+        positions = cmd_data["motor_cmd"].get("positions") or []
+        if len(positions) < 29:
+            return
+        self._positions_buf[:29].copy_(
+            torch.tensor(positions[:29], dtype=torch.float32, device=self.env.device)
+        )
+        arm_vals = self._positions_buf.index_select(0, self._arm_source_idx_t)
+        full_action.index_copy_(0, self._arm_target_idx_t, arm_vals)
+
+    def _apply_hand_commands(self, full_action):
+        if self.inspire_dds and hasattr(self, "_inspire_source_idx_t"):
+            inspire_cmds = self.inspire_dds.get_inspire_hand_command()
+            if inspire_cmds and "positions" in inspire_cmds:
+                inspire_cmds_positions = inspire_cmds["positions"]
+                if len(inspire_cmds_positions) >= 12:
+                    self._inspire_buf.copy_(torch.tensor(inspire_cmds_positions[:12], dtype=torch.float32, device=self.env.device))
+                    base_vals = self._inspire_buf.index_select(0, self._inspire_source_idx_t)
+                    full_action.index_copy_(0, self._inspire_target_idx_t, base_vals)
+                    special_vals = self._inspire_buf.index_select(0, self._inspire_special_source_idx_t) * self._inspire_special_scales_t
+                    full_action.index_copy_(0, self._inspire_special_target_idx_t, special_vals)
+
+    def _step_physics(self, full_action):
+        for _ in range(4):
+            self.env.scene["robot"].set_joint_position_target(full_action)
+            self.env.scene.write_data_to_sim()
+            self.env.sim.step(render=False)
+            self.env.scene.update(dt=self.env.physics_dt)
+        self.env.sim.render()
+        self.env.observation_manager.compute()
+
     def _setup_dds(self):
         """Setup DDS communication"""
         print(f"enable_robot: {self.enable_robot}")
@@ -301,7 +586,9 @@ class DDSRLActionProvider(ActionProvider):
             return self.load_jit_pt_policy(path)
 
     def load_jit_pt_policy(self,path):
-        return torch.jit.load(path)
+        model = torch.jit.load(path, map_location=self.env.device)
+        model.eval()
+        return model
 
     def load_onnx_policy(self,path):
         model = ort.InferenceSession(path)
@@ -374,6 +661,10 @@ class DDSRLActionProvider(ActionProvider):
         return action
     def get_action(self, env) -> Optional[torch.Tensor]:
         """Get action from DDS"""
+        if self.use_wo_gait:
+            return self._get_wo_gait_action()
+        if self.use_unitree_loco:
+            return self._get_unitree_loco_action()
         try:
             full_action = self._full_action_buf
             full_action.zero_()
