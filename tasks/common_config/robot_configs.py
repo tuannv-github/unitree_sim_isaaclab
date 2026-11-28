@@ -8,7 +8,7 @@ support different robot variants: with/without waist joint, different finger con
 
 from isaaclab.assets import ArticulationCfg
 from isaaclab.utils import configclass
-from robots.unitree import G129_CFG_WITH_DEX1_BASE_FIX,G129_CFG_WITH_DEX3_BASE_FIX,G129_CFG_WITH_INSPIRE_HAND,G129_CFG_WITH_DEX1_WHOLEBODY,G129_CFG_WITH_DEX3_WHOLEBODY,G129_CFG_WITH_INSPIRE_WHOLEBODY,H12_CFG_WITH_INSPIRE_HAND
+from robots.unitree import G129_CFG_WITH_DEX1_BASE_FIX,G129_CFG_WITH_DEX3_BASE_FIX,G129_CFG_WITH_INSPIRE_HAND,G129_CFG_WITH_DEX1_WHOLEBODY,G129_CFG_WITH_DEX3_WHOLEBODY,G129_CFG_WITH_INSPIRE_WHOLEBODY,G129_CFG_WITH_RUBBER_WHOLEBODY,H12_CFG_WITH_INSPIRE_HAND
 from typing import Optional, Dict, Tuple, Literal
 
 
@@ -316,6 +316,18 @@ class G1RobotPresets:
             is_have_hand=False,
             base_config=G129_CFG_WITH_INSPIRE_WHOLEBODY,
             update_default_joint_pos=False )
+
+    @classmethod
+    def g1_29dof_rubber_wholebody(cls, init_pos: Tuple[float, float, float] = (-0.15, 0.0, 0.80),
+        init_rot: Tuple[float, float, float, float] = (0.7071, 0, 0, 0.7071)) -> ArticulationCfg:
+        """wholebody walk - Unitree dummy rubber hands (no finger DOFs)"""
+        return RobotBaseCfg.get_base_config(
+            init_pos=init_pos,
+            init_rot=init_rot,
+            include_waist=True,
+            is_have_hand=False,
+            base_config=G129_CFG_WITH_RUBBER_WHOLEBODY,
+            update_default_joint_pos=False)
 
 @configclass
 class H12RobotPresets:
